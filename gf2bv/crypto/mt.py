@@ -1,6 +1,7 @@
 import random
 
 from .. import BitVec
+from .._internal import bv_xor_shift_mask
 
 
 class MersenneTwister:
@@ -39,6 +40,16 @@ class MersenneTwister:
             self.mt[i] = self.mt[(i + self.m) % self.n] ^ (y >> 1) ^ sel
 
     def temper(self, y):
+        if isinstance(y, BitVec) and len(y._bits) == self.w:
+            # Fused path: each `y ^= (y shift) & mask` becomes one C call,
+            # avoiding two intermediate tuple allocations per stage. This is
+            # the hot path for symbolic MT state recovery.
+            bits = y._bits
+            bits = bv_xor_shift_mask(bits, self.u, True, self.d)
+            bits = bv_xor_shift_mask(bits, self.s, False, self.w1 & self.b)
+            bits = bv_xor_shift_mask(bits, self.t, False, self.w1 & self.c)
+            bits = bv_xor_shift_mask(bits, self.l, True, self.w1)
+            return BitVec(bits)
         y ^= (y >> self.u) & self.d
         y ^= (y << self.s) & self.w1 & self.b
         y ^= (y << self.t) & self.w1 & self.c
@@ -53,8 +64,59 @@ class MersenneTwister:
         self.mti += 1
         return self.temper(y)
 
+    @property
+    def _temper_output_map(self):
+        # Lazy, per-instance cache. For each output bit index p, list the input
+        # bit indices whose XOR produces temper(y) bit p. Computed by running
+        # the integer temper on each basis vector 1<<i.
+        cache = self.__dict__.get("_temper_output_map_cache")
+        if cache is not None:
+            return cache
+        maps: list[list[int]] = [[] for _ in range(self.w)]
+        for i in range(self.w):
+            y = 1 << i
+            y ^= (y >> self.u) & self.d
+            y ^= (y << self.s) & self.w1 & self.b
+            y ^= (y << self.t) & self.w1 & self.c
+            y ^= y >> self.l
+            for p in range(self.w):
+                if (y >> p) & 1:
+                    maps[p].append(i)
+        self.__dict__["_temper_output_map_cache"] = maps
+        return maps
+
     def _getrandbits_word(self, k):
-        r = self()
+        # Fast path for symbolic BitVec when few output bits are requested:
+        # compute only those bits via the precomputed temper linear map. For
+        # MT19937 the average hamming weight per output bit is ~5, so for
+        # small k this beats the full-temper path which always does ~59
+        # PyLong XORs regardless of k. The threshold of half the word
+        # width keeps the break-even on the cautious side — beyond that the
+        # full temper reuses intermediate results and wins.
+        if self.mti >= self.n:
+            self.twist()
+            self.mti = 0
+        y = self.mt[self.mti]
+        self.mti += 1
+        if (
+            isinstance(y, BitVec)
+            and len(y._bits) == self.w
+            and k <= self.w // 2
+        ):
+            maps = self._temper_output_map
+            bits = y._bits
+            out: list[int] = []
+            for p in range(self.w - k, self.w):
+                indices = maps[p]
+                if not indices:
+                    out.append(0)
+                    continue
+                r = bits[indices[0]]
+                for idx in indices[1:]:
+                    r = r ^ bits[idx]
+                out.append(r)
+            return BitVec(tuple(out))
+        r = self.temper(y)
         if isinstance(r, BitVec):
             return r[self.w - k :]
         return r >> (self.w - k)
