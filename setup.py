@@ -31,22 +31,55 @@ def download_and_build_m4ri():
         if not workdir.exists():
             raise FileNotFoundError(f"Failed to extract {workdir}")
         subprocess.run("autoreconf --install", shell=True, cwd=workdir, check=True)
-        subprocess.run(
-            './configure CFLAGS="-fPIC -O3 -march=native -mtune=native" --enable-openmp --enable-thread-safe',
-            shell=True,
-            cwd=workdir,
-            check=True,
-        )
+        if sys.platform.startswith("darwin"):
+            # Apple clang's OpenMP needs `-Xpreprocessor -fopenmp`, which
+            # m4ri's configure doesn't probe for. Configure without its
+            # OpenMP detection and patch m4ri_config.h + CFLAGS manually.
+            libomp_prefix = os.environ.get(
+                "LIBOMP_PREFIX", "/opt/homebrew/opt/libomp"
+            )
+            omp_cflags = f"-Xpreprocessor -fopenmp -I{libomp_prefix}/include"
+            omp_ldflags = f"-L{libomp_prefix}/lib -lomp"
+            subprocess.run(
+                f'./configure CFLAGS="-fPIC -O3 -march=native -mtune=native {omp_cflags}" '
+                f'LDFLAGS="{omp_ldflags}" --enable-thread-safe',
+                shell=True,
+                cwd=workdir,
+                check=True,
+            )
+            # Flip __M4RI_HAVE_OPENMP=1 so the OMP pragmas compile in;
+            # m4ri's autoconf probe for OpenMP fails on Apple clang because
+            # it only tries bare `-fopenmp`.
+            config_h = workdir / "m4ri" / "m4ri_config.h"
+            text = config_h.read_text()
+            config_h.write_text(
+                text.replace(
+                    "#define __M4RI_HAVE_OPENMP\t\t0",
+                    "#define __M4RI_HAVE_OPENMP\t\t1",
+                )
+            )
+        else:
+            subprocess.run(
+                './configure CFLAGS="-fPIC -O3 -march=native -mtune=native" --enable-openmp --enable-thread-safe',
+                shell=True,
+                cwd=workdir,
+                check=True,
+            )
         subprocess.run("make -j", shell=True, cwd=workdir, check=True)
         if not libm4ri_a.exists():
             raise FileNotFoundError(f"Failed to build {libm4ri_a}")
     extra_compile_args = ["-O3", "-march=native", "-mtune=native"]
     extra_link_args = []
     if sys.platform.startswith("darwin"):
-        # you may want to use the following line if you installed libomp via Homebrew
-        # export LDFLAGS="-L/opt/homebrew/opt/libomp/lib"
-        extra_compile_args += ["-Xpreprocessor", "-fopenmp"]
-        extra_link_args += ["-lomp"]
+        libomp_prefix = os.environ.get(
+            "LIBOMP_PREFIX", "/opt/homebrew/opt/libomp"
+        )
+        extra_compile_args += [
+            "-Xpreprocessor",
+            "-fopenmp",
+            f"-I{libomp_prefix}/include",
+        ]
+        extra_link_args += [f"-L{libomp_prefix}/lib", "-lomp"]
     elif not sys.platform.startswith("win"):
         extra_compile_args += ["-fopenmp"]
         extra_link_args += ["-fopenmp"]
