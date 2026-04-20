@@ -163,3 +163,7 @@ cython_debug/
 
 ignore
 m4ri-release-*
+# setup.py downloads m4ri-{release}/ on build
+m4ri-*/
+# local uv lockfile
+uv.lock
