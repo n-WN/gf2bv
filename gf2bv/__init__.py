@@ -232,11 +232,9 @@ class LinearSystem:
             # no solution
             return
         cols = self._cols
-        if cols > len(eqs):
-            # m4ri_solve requires rows >= cols, pad with zeros
-            eqs += [0] * (cols - len(eqs))
         # all mode (mode == 1): may return None if no solution, otherwise return an iterator
         # one solution mode (mode == 0): return the solution directly if it exists, otherwise return None
+        # the native solver pads missing rows with zeros internally
         return m4ri_solve(eqs, cols, mode)
 
     def _convert_sol(self, s: int) -> tuple[int, ...]:

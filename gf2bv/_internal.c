@@ -9,10 +9,12 @@
 #define NON_SIZE_BITS 3
 #define PyLong_DigitCount(o) ((o)->long_value.lv_tag >> NON_SIZE_BITS)
 #define GET_OB_DIGITS(o) ((o)->long_value.ob_digit)
+#define PyLong_IsNegative(o) (((o)->long_value.lv_tag & _PyLong_SIGN_MASK) == 2)
 #else
 // pre 3.12
 #define PyLong_DigitCount(o) Py_ABS(Py_SIZE(o))
 #define GET_OB_DIGITS(o) ((o)->ob_digit)
+#define PyLong_IsNegative(o) (Py_SIZE(o) < 0)
 #endif
 
 #if PY_VERSION_HEX >= 0x030C0000
@@ -36,6 +38,81 @@ static inline PyObject *mzd_vector_to_pylong(char *buf, mzd_t *v) {
 		buf[len - 1 - c] = mzd_read_bit(v, 0, c) ? '1' : '0';
 	}
 	return PyLong_FromString(buf, NULL, 2);
+}
+
+static inline word low_bitmask(int bits) {
+	if (bits <= 0)
+		return 0;
+	if (bits >= 64)
+		return UINT64_MAX;
+	return (((word)1) << bits) - 1;
+}
+
+static inline BIT pylong_pack_mzd_row_skip_lsb(PyLongObject *value,
+                                               word *row,
+                                               wi_t width) {
+	Py_ssize_t n_digits = PyLong_DigitCount(value);
+	if (n_digits == 0) {
+		for (wi_t word_idx = 0; word_idx < width; word_idx++) {
+			row[word_idx] = 0;
+		}
+		return 0;
+	}
+
+	const digit *digits = GET_OB_DIGITS(value);
+	BIT low = digits[0] & 1;
+	word spill = ((word)digits[0]) >> 1;
+	int spill_bits = PyLong_SHIFT - 1;
+	Py_ssize_t digit_idx = 1;
+
+	for (wi_t word_idx = 0; word_idx < width; word_idx++) {
+		word packed = 0;
+		int filled = 0;
+
+		if (spill_bits > 0) {
+			int take = spill_bits < 64 ? spill_bits : 64;
+			packed = spill & low_bitmask(take);
+			spill >>= take;
+			spill_bits -= take;
+			filled = take;
+		}
+
+		while (filled < 64 && digit_idx < n_digits) {
+			word next = digits[digit_idx++];
+			if (filled <= 64 - PyLong_SHIFT) {
+				packed |= next << filled;
+				filled += PyLong_SHIFT;
+			} else {
+				int take = 64 - filled;
+				packed |= (next & low_bitmask(take)) << filled;
+				spill = next >> take;
+				spill_bits = PyLong_SHIFT - take;
+				filled = 64;
+			}
+		}
+
+		row[word_idx] = packed;
+	}
+
+	return low;
+}
+
+static inline int object_bit_constant(PyObject *obj) {
+	if (obj == Py_False)
+		return 0;
+	if (obj == Py_True)
+		return 1;
+	if (!PyLong_Check(obj))
+		return -1;
+	PyLongObject *value = (PyLongObject *)obj;
+	if (PyLong_IsNegative(value))
+		return -1;
+	Py_ssize_t n_digits = PyLong_DigitCount(value);
+	if (n_digits == 0)
+		return 0;
+	if (n_digits == 1 && GET_OB_DIGITS(value)[0] == 1)
+		return 1;
+	return -1;
 }
 
 #define Iter_PyLong_Bits(obj, max, action, after_action)                      \
@@ -356,6 +433,94 @@ mzd_t *_mzd_kernel_left_pluq(mzd_t *A,
 	return R;
 }
 
+// Fast path for SOLVE_MODE_SINGLE: build [A | b] and RREF via M4RI.
+// Returns a Python int solution or Py_None if inconsistent.
+static PyObject *m4ri_solve_single_augmented(PyObject *linsys_list,
+                                             Py_ssize_t cols) {
+	Py_ssize_t used_rows = PyList_GET_SIZE(linsys_list);
+	Py_ssize_t rows = used_rows > cols ? used_rows : cols;
+
+	// Aug = [A | b] where the last column holds the affine (b) bit.
+	mzd_t *Aug = mzd_init(rows, cols + 1);
+	if (Aug == NULL) {
+		return PyErr_NoMemory();
+	}
+	wi_t pack_width = (cols + 63) / 64;
+	int b_col_word = cols / 64;
+	int b_col_bit = cols % 64;
+	// Mask to clear any stray bits in A's last packed word above column cols-1.
+	// pylong_pack_mzd_row_skip_lsb fills pack_width*64 bits, which may exceed
+	// cols when cols is not a multiple of 64, so a malformed input with extra
+	// high bits could otherwise bleed into the b column.
+	word a_high_mask = low_bitmask(cols % 64 ? cols % 64 : 64);
+
+	for (Py_ssize_t r = 0; r < used_rows; r++) {
+		PyObject *item = PyList_GET_ITEM(linsys_list, r);
+		if (!PyLong_Check(item)) {
+			mzd_free(Aug);
+			PyErr_SetString(PyExc_TypeError, "List items must be integers");
+			return NULL;
+		}
+		PyLongObject *v = (PyLongObject *)item;
+		if (PyLong_DigitCount(v) == 0)
+			continue;
+		word *row = mzd_row(Aug, r);
+		BIT low = pylong_pack_mzd_row_skip_lsb(v, row, pack_width);
+		row[pack_width - 1] &= a_high_mask;
+		if (low)
+			row[b_col_word] |= ((word)1) << b_col_bit;
+	}
+
+	PyThreadState *_save = PyEval_SaveThread();
+	rci_t rank = mzd_echelonize_m4ri(Aug, 1, 0);
+
+	// After RREF, each of the first `rank` rows has a unique leading 1. If
+	// any leading 1 is in the last (augmented b) column, the system is
+	// inconsistent. Otherwise variable j's value equals the b-column bit of
+	// the row whose pivot is column j.
+	mzd_t *sol0 = mzd_init(1, cols);
+	if (sol0 == NULL) {
+		mzd_free(Aug);
+		PyEval_RestoreThread(_save);
+		return PyErr_NoMemory();
+	}
+	int inconsistent = 0;
+	for (rci_t i = 0; i < rank; i++) {
+		word *row = mzd_row(Aug, i);
+		rci_t pivot = -1;
+		for (wi_t w = 0; w < Aug->width; w++) {
+			if (row[w]) {
+				pivot = w * 64 + __builtin_ctzll(row[w]);
+				break;
+			}
+		}
+		if (pivot == cols) {
+			inconsistent = 1;
+			break;
+		}
+		if ((row[b_col_word] >> b_col_bit) & 1)
+			mzd_write_bit(sol0, 0, pivot, 1);
+	}
+	mzd_free(Aug);
+	PyEval_RestoreThread(_save);
+
+	if (inconsistent) {
+		mzd_free(sol0);
+		return PythonNone;
+	}
+
+	char *str = malloc(cols + 1);
+	if (str == NULL) {
+		mzd_free(sol0);
+		return PyErr_NoMemory();
+	}
+	str[cols] = '\0';
+	PyObject *ret = mzd_vector_to_pylong(str, sol0);
+	free(str);
+	mzd_free(sol0);
+	return ret;
+}
+
 PyObject *m4ri_solve(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
 	PyObject *linsys_list;
 	Py_ssize_t cols;
@@ -386,13 +551,11 @@ PyObject *m4ri_solve(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
 		PyErr_SetString(PyExc_ValueError, "Invalid mode");
 		return NULL;
 	}
-	Py_ssize_t rows = PyList_GET_SIZE(linsys_list);
-	if (rows < cols) {
-		PyErr_SetString(PyExc_ValueError,
-		                "Number of rows must be greater than or equal to "
-		                "number of columns, try pad with zeros.");
-		return NULL;
+	if (mode == SOLVE_MODE_SINGLE) {
+		return m4ri_solve_single_augmented(linsys_list, cols);
 	}
+	Py_ssize_t used_rows = PyList_GET_SIZE(linsys_list);
+	Py_ssize_t rows = used_rows > cols ? used_rows : cols;
 
 	// Ax = B
 	mzd_t *A = mzd_init(rows, cols);
@@ -400,7 +563,7 @@ PyObject *m4ri_solve(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
 
 	int B_is_not_zero = 0;
 
-	for (Py_ssize_t r = 0; r < rows; r++) {
+	for (Py_ssize_t r = 0; r < used_rows; r++) {
 		PyObject *item = PyList_GET_ITEM(linsys_list, r);
 		if (!PyLong_Check(item)) {
 			mzd_free(A);
@@ -413,16 +576,14 @@ PyObject *m4ri_solve(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
 		// row in A: [v_1 v_2 ... v_cols]
 		// row in B: [v_0]
 		PyLongObject *v = (PyLongObject *)item;
-		Iter_PyLong_Bits(v, cols + 1,
-		                 {
-			                 if (bitcnt == 0) {
-				                 mzd_write_bit(B, r, 0, bit);
-				                 B_is_not_zero |= bit;
-			                 } else {
-				                 mzd_write_bit(A, r, bitcnt - 1, bit);
-			                 }
-		                 },
-		                 {});
+		if (PyLong_DigitCount(v) == 0) {
+			continue;
+		}
+		word *A_row = mzd_row(A, r);
+		BIT low = pylong_pack_mzd_row_skip_lsb(v, A_row, A->width);
+		A_row[A->width - 1] &= A->high_bitmask;
+		mzd_row(B, r)[0] = low;
+		B_is_not_zero |= low;
 	}
 
 	// release GIL because we don't need to call Python API now
@@ -603,6 +764,92 @@ PyObject *mul_bit_quad(PyObject *self,
 	return v;
 }
 
+// Fused: result[i] = bits[i] XOR ((shifted)[i] AND mask_bit[i])
+// where (shifted)[i] = bits[i+n] (right shift) or bits[i-n] (left shift),
+//   clamped to 0 when the index is out of range.
+// This replaces the common pattern `y ^= (y >> n) & mask` (or `<<`) with a
+// single pass, avoiding two intermediate tuple allocations and their
+// dispatch overhead. mask must be a non-negative Python int; its bits 0..N-1
+// are consulted, where N = len(bits).
+PyObject *bv_xor_shift_mask(PyObject *self,
+                            PyObject *const *args,
+                            Py_ssize_t nargs) {
+	if (nargs != 4) {
+		PyErr_SetString(PyExc_TypeError,
+		                "bv_xor_shift_mask requires 4 arguments");
+		return NULL;
+	}
+	PyObject *bits = args[0];
+	if (!PyTuple_Check(bits)) {
+		PyErr_SetString(PyExc_TypeError, "bits must be a tuple");
+		return NULL;
+	}
+	Py_ssize_t shift = PyLong_AsSsize_t(args[1]);
+	if (shift < 0) {
+		if (shift == -1 && PyErr_Occurred())
+			return NULL;
+		PyErr_SetString(PyExc_ValueError, "shift must be non-negative");
+		return NULL;
+	}
+	int is_right = PyObject_IsTrue(args[2]);
+	if (is_right < 0)
+		return NULL;
+	PyObject *mask_obj = args[3];
+	if (!PyLong_Check(mask_obj)) {
+		PyErr_SetString(PyExc_TypeError, "mask must be an integer");
+		return NULL;
+	}
+	PyLongObject *mask_long = (PyLongObject *)mask_obj;
+	if (PyLong_IsNegative(mask_long)) {
+		PyErr_SetString(PyExc_ValueError, "mask must be non-negative");
+		return NULL;
+	}
+	Py_ssize_t mask_ndig = PyLong_DigitCount(mask_long);
+	const digit *mask_digits = GET_OB_DIGITS(mask_long);
+
+	Py_ssize_t n = PyTuple_GET_SIZE(bits);
+	PyObject *ret = PyTuple_New(n);
+	if (ret == NULL)
+		return NULL;
+	for (Py_ssize_t i = 0; i < n; i++) {
+		Py_ssize_t digit_idx = i / PyLong_SHIFT;
+		int mask_bit = 0;
+		if (digit_idx < mask_ndig) {
+			int bit_in_digit = (int)(i % PyLong_SHIFT);
+			mask_bit = (int)((mask_digits[digit_idx] >> bit_in_digit) & 1);
+		}
+		PyObject *a_item = PyTuple_GET_ITEM(bits, i);
+		PyObject *result_item;
+		Py_ssize_t src = is_right ? i + shift : i - shift;
+		if (mask_bit == 0 || src < 0 || src >= n) {
+			result_item = Py_NewRef(a_item);
+		} else {
+			PyObject *b_item = PyTuple_GET_ITEM(bits, src);
+			int bit_a = object_bit_constant(a_item);
+			int bit_b = object_bit_constant(b_item);
+			if (bit_a == 0) {
+				result_item = Py_NewRef(b_item);
+			} else if (bit_b == 0) {
+				result_item = Py_NewRef(a_item);
+			} else if (bit_a == 1 && bit_b == 1) {
+				result_item = PythonFalse;
+			} else if (bit_a == 1) {
+				result_item = PyNumber_Xor(b_item, Py_True);
+			} else if (bit_b == 1) {
+				result_item = PyNumber_Xor(a_item, Py_True);
+			} else {
+				result_item = PyNumber_Xor(a_item, b_item);
+			}
+			if (result_item == NULL) {
+				Py_DECREF(ret);
+				return NULL;
+			}
+		}
+		PyTuple_SET_ITEM(ret, i, result_item);
+	}
+	return ret;
+}
+
 PyObject *xor_tuple(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
 	PyObject *a, *b;
 	if (nargs != 2) {
@@ -625,7 +872,22 @@ PyObject *xor_tuple(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
 	for (Py_ssize_t i = 0; i < len_a; i++) {
 		PyObject *item_a = PyTuple_GET_ITEM(a, i);
 		PyObject *item_b = PyTuple_GET_ITEM(b, i);
-		PyObject *xor_item = PyNumber_Xor(item_a, item_b);
+		int bit_a = object_bit_constant(item_a);
+		int bit_b = object_bit_constant(item_b);
+		PyObject *xor_item;
+		if (bit_a == 0) {
+			xor_item = Py_NewRef(item_b);
+		} else if (bit_b == 0) {
+			xor_item = Py_NewRef(item_a);
+		} else if (bit_a == 1 && bit_b == 1) {
+			xor_item = PythonFalse;
+		} else if (bit_a == 1) {
+			xor_item = PyNumber_Xor(item_b, Py_True);
+		} else if (bit_b == 1) {
+			xor_item = PyNumber_Xor(item_a, Py_True);
+		} else {
+			xor_item = PyNumber_Xor(item_a, item_b);
+		}
 		if (xor_item == NULL) {
 			Py_DECREF(ret);
 			PyErr_SetString(
@@ -781,6 +1043,15 @@ static PyMethodDef methods[] = {
      "\n"
      "Multiply two linear symbolic bits to a linearized quadratic symbolic "
      "bit"},
+    {"bv_xor_shift_mask", _PyCFunction_CAST(bv_xor_shift_mask), METH_FASTCALL,
+     "bv_xor_shift_mask(bits, shift, is_right, mask)\n"
+     "--\n"
+     "\n"
+     "Fused `bits ^ ((bits shifted) & mask)`: returns a new tuple. For "
+     "is_right=True the shift is right (index i pulls from i+shift); for "
+     "is_right=False it is left (index i pulls from i-shift). Out-of-range "
+     "source indices contribute zero. mask must be a non-negative int; only "
+     "its low N bits are consulted where N = len(bits)."},
     {"xor_tuple", _PyCFunction_CAST(xor_tuple), METH_FASTCALL,
      "xor_tuple(a, b)\n"
      "--\n"
